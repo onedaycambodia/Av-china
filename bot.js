@@ -230,7 +230,15 @@ async function sendPhotoNative(chatId, png, caption, replyMarkup) {
     fd.append('caption', caption);
     if (replyMarkup) fd.append('reply_markup', JSON.stringify(replyMarkup));
     fd.append('photo', new Blob([png], { type: 'image/png' }), 'khqr.png');
-    const res = await fetch(`https://api.telegram.org/bot${process.env.BOT_TOKEN}/sendPhoto`, { method: 'POST', body: fd, signal: AbortSignal.timeout(25000) });
+    let res;
+    for (let attempt = 1; ; attempt++) { // "fetch failed" = the connection to Telegram dropped: try up to 3 times
+        try { res = await fetch(`https://api.telegram.org/bot${process.env.BOT_TOKEN}/sendPhoto`, { method: 'POST', body: fd, signal: AbortSignal.timeout(25000) }); break; }
+        catch (e) {
+            console.error(`sendPhoto attempt ${attempt}:`, e.message, (e.cause && (e.cause.code || e.cause.message)) || '');
+            if (attempt >= 3 || e.name !== 'TypeError') throw e;
+            await new Promise(r => setTimeout(r, attempt * 1000));
+        }
+    }
     const j = await res.json().catch(() => null);
     if (!j || !j.ok) throw new Error('sendPhoto: ' + (j && j.description ? j.description : 'HTTP ' + res.status));
     return j.result;
@@ -392,7 +400,8 @@ function scheduleChecks(telegram, o) {
     scheduled.add(o.id);
     const age = Date.now() - new Date(o.created_at).getTime();
     for (const s of AUTO_CHECKS_SEC) {
-        setTimeout(() => autoCheck(telegram, o.id), Math.max(0, s * 1000 - age));
+        const life = new Date(o.expires_at) - new Date(o.created_at);
+        setTimeout(() => autoCheck(telegram, o.id), Math.max(0, Math.min(s * 1000, life - 10000) - age)); // never later than 10 s before expiry
     }
     setTimeout(() => scheduled.delete(o.id), Math.max(0, QR_SECONDS * 1000 - age) + 1000);
 }
@@ -434,6 +443,21 @@ async function isMember(telegram, channelId, uid) {
 // Set ADMIN_CONTACT in Railway (e.g. @youradmin) to show the admin's username in the message. Back to normal automatically after the daily reset (00:00 Phnom Penh).
 const ADMIN_CONTACT = (process.env.ADMIN_CONTACT || '@FinnDigital1').trim();
 const QUOTA_TEXT = '⚙️ ប្រព័ន្ធកំពុងធ្វើការ Update ។ សូមអធ្យាស្រ័យបងសុំឆាតទៅកាន់ Admin ដើម្បីទិញជំនួសវិញ 🙏🏻' + (ADMIN_CONTACT ? '\n' + ADMIN_CONTACT : '');
+// The real expiry written inside a KHQR (tag 99, sub-tag 01, in ms). Paylink chooses its own (15 min), whatever QR_SECONDS says.
+function qrExpiry(qr) {
+    const read = (str) => {
+        const out = {};
+        for (let i = 0; i + 4 <= str.length;) {
+            const len = Number(str.slice(i + 2, i + 4));
+            if (!Number.isInteger(len)) break;
+            out[str.slice(i, i + 2)] = str.slice(i + 4, i + 4 + len);
+            i += 4 + len;
+        }
+        return out;
+    };
+    const top = read(String(qr || ''));
+    return top['99'] ? Number(read(top['99'])['01']) || 0 : 0;
+}
 const buying = new Set(); // users whose QR is being made right now (ignores double taps)
 
 async function buyFlow(telegram, chatId, uid, pid) {
@@ -458,7 +482,7 @@ async function buyFlow(telegram, chatId, uid, pid) {
     }
 
     // reuse a still-valid unpaid QR instead of making a new one on every tap (but not one made with an old price)
-    let o = ex.rows.find(r => r.status === 'AWAITING' && Number(r.amount) === Number(p.price));
+    let o = ex.rows.find(r => r.status === 'AWAITING' && Number(r.amount) === Number(p.price) && (qrExpiry(r.qr) || Infinity) > Date.now() + 60000); // never show a dead QR again
     if (MAX_FALSE_CLAIMS > 0 && claims >= MAX_FALSE_CLAIMS) return telegram.sendMessage(chatId, BLOCK_TEXT);
     if (!o && MAX_EXPIRED_QR > 0 && exp.rows[0].n >= MAX_EXPIRED_QR && !BYPASS_IDS.includes(String(uid))) {
         return telegram.sendMessage(chatId, `⛔ បងបានបង្កើត QR ${MAX_EXPIRED_QR} ដងហើយ តែមិនទាន់បានបង់ប្រាក់។\nសូមរង់ចាំដល់ថ្ងៃស្អែក ទើបអាចបង្កើត QR ថ្មីបាន។`);
@@ -466,10 +490,11 @@ async function buyFlow(telegram, chatId, uid, pid) {
     if (!o && bakong.degraded()) return telegram.sendMessage(chatId, QUOTA_TEXT); // quota used up: no new QR until it resets
     if (!o) {
         const id = Number(seq.rows[0].id);
-        const expiresAt = Date.now() + QR_SECONDS * 1000;
+        let expiresAt = Date.now() + QR_SECONDS * 1000;
         let k;
         try { k = await bakong.createKhqr({ amount: p.price, billNumber: `B${id}`, expiresAt }); }
         catch (e) { console.error('create QR failed:', e.message); return telegram.sendMessage(chatId, 'បង្កើត QR មិនបាន សូមព្យាយាមម្តងទៀត។'); }
+        expiresAt = qrExpiry(k.qr) || expiresAt; // countdown follows the QR itself
         o = (await pool.query(
             'INSERT INTO bot_orders (id, tg_user_id, product_id, amount, qr, md5, expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *',
             [id, uid, pid, p.price, k.qr, k.md5, new Date(expiresAt)]
