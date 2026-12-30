@@ -187,7 +187,6 @@ bot.use(async (ctx, next) => {
 
 // ---------- Gate: only members of the "Done Paid" channel may buy ----------
 const GATE_CHANNEL_ID = (process.env.DONE_PAID_CHANNEL_ID || '').trim();
-const denyText = () => '⛔ សូមអភ័យទោសបង! Bot នេះសម្រាប់តែសមាជិកក្នុង Done Paid Channel ប៉ុណ្ណោះ។' + (ADMIN_CONTACT ? '\nបើបងជាសមាជិក តែប្រើមិនបាន សូមទាក់ទង Admin៖ ' + ADMIN_CONTACT : '');
 // Checked on every /start and every buy. If Telegram cannot confirm membership, the answer is NO.
 async function inDonePaid(telegram, uid) {
     try {
@@ -214,7 +213,7 @@ async function showProducts(ctx) {
 }
 bot.start(guard(async (ctx) => {
     if (ctx.chat.type !== 'private') return;
-    if (!(await inDonePaid(ctx.telegram, ctx.from.id))) return ctx.reply(denyText(), Markup.removeKeyboard());
+    if (!(await inDonePaid(ctx.telegram, ctx.from.id))) return; // not a member: stay completely silent
     return showProducts(ctx);
 }));
 
@@ -439,7 +438,8 @@ const buying = new Set(); // users whose QR is being made right now (ignores dou
 
 async function buyFlow(telegram, chatId, uid, pid) {
     // gate first: covers the inline button, the keyboard button and buttons in old messages
-    if (!(await inDonePaid(telegram, uid))) return telegram.sendMessage(chatId, denyText(), { reply_markup: { remove_keyboard: true } });
+    if (!(await inDonePaid(telegram, uid))) return; // not a member: no reply
+    telegram.sendChatAction(chatId, 'upload_photo').catch(() => {}); // "sending photo..." feedback, members only
     const p = PRODUCTS[pid];
     // one query for "already paid" + "still-valid QR", and the next order id, in parallel
     const [member, ex, seq, exp, claims] = await Promise.all([
@@ -497,7 +497,6 @@ const startBuy = async (ctx, pid) => {
     const uid = ctx.from.id, chatId = ctx.chat.id, telegram = ctx.telegram;
     if (buying.has(uid)) return;
     buying.add(uid);
-    ctx.sendChatAction('upload_photo').catch(() => {}); // instant "sending photo..." feedback
     buyFlow(telegram, chatId, uid, pid)
         .catch(async (e) => {
             console.error('buy error:', e.stack || e.message);
